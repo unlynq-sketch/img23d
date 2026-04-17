@@ -1,0 +1,6 @@
+{
+  "name": "Image Relief 3D",
+  "description": "A minimalist dashboard to convert 2D images into interactive 3D relief models.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}
