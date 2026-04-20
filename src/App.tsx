@@ -1,8 +1,13 @@
 import React, { useState, useRef, useEffect, Suspense } from 'react';
-import { Upload, Image as ImageIcon, Box, SlidersHorizontal, Trash2, Download, Maximize, RefreshCw } from 'lucide-react';
+import { Upload, Image as ImageIcon, Box, SlidersHorizontal, Trash2, Download, Maximize, RefreshCw, Code, X, Copy, Check, Loader2 } from 'lucide-react';
 import { Canvas, useFrame, useLoader } from '@react-three/fiber';
 import { OrbitControls, Environment, ContactShadows, Float, Center, useTexture } from '@react-three/drei';
 import * as THREE from 'three';
+import { GLTFExporter } from 'three/examples/jsm/exporters/GLTFExporter.js';
+import { ref, uploadBytes, getDownloadURL } from 'firebase/storage';
+import { doc, setDoc, getDoc, serverTimestamp } from 'firebase/firestore';
+import { storage, db, signIn } from './lib/firebase';
+import { createExtrusionGeometryFromImage } from './lib/vectorize';
 
 const BG_PRESETS = {
   white: { bg: '#fdfdfd', text: '#111111', sub: '#888888', border: '#e5e5e5' },
@@ -20,7 +25,9 @@ const ImageTo3D = ({
   edgeThreshold,
   bevel,
   layers,
-  finish
+  finish,
+  floatSpeed,
+  exportRef
 }: { 
   imageUrl: string, 
   thickness: number, 
@@ -29,7 +36,9 @@ const ImageTo3D = ({
   edgeThreshold: number,
   bevel: number,
   layers: number,
-  finish: 'matte' | 'glossy' | 'metal'
+  finish: 'matte' | 'glossy' | 'metal',
+  floatSpeed: number,
+  exportRef?: React.MutableRefObject<(() => void) | undefined>
 }) => {
   const texture = useTexture(imageUrl);
   const groupRef = useRef<THREE.Group>(null);
@@ -50,6 +59,31 @@ const ImageTo3D = ({
     }
   });
 
+  useEffect(() => {
+    if (exportRef) {
+      exportRef.current = () => {
+        if (!groupRef.current) return;
+        const exporter = new GLTFExporter();
+        exporter.parse(
+          groupRef.current,
+          (gltf) => {
+            const blob = new Blob([gltf as ArrayBuffer], { type: 'application/octet-stream' });
+            const url = URL.createObjectURL(blob);
+            const link = document.createElement('a');
+            link.style.display = 'none';
+            link.href = url;
+            link.download = '3D_Logo_Export.glb';
+            document.body.appendChild(link);
+            link.click();
+            URL.revokeObjectURL(url);
+          },
+          (err) => console.error('Export error:', err),
+          { binary: true }
+        );
+      };
+    }
+  }, [exportRef]);
+
   const width = 8;
   const height = width / aspectRatio;
 
@@ -62,46 +96,37 @@ const ImageTo3D = ({
     }
   }, [finish]);
 
+  const geometry = React.useMemo(() => {
+    if (!texture || !texture.image) return null;
+    return createExtrusionGeometryFromImage(
+      texture.image,
+      edgeThreshold,
+      thickness,
+      bevel > 0,
+      Math.max(0.01, bevel * 2),
+      Math.max(0.01, bevel * 2),
+    );
+  }, [texture, edgeThreshold, thickness, bevel]);
+
   return (
     <Center>
-      <Float speed={1.5} rotationIntensity={0.1} floatIntensity={0.5}>
-        <group ref={groupRef} position={[0, 0, -thickness / 2]}>
-          {Array.from({ length: layers }).map((_, i) => {
-            const t = i / (layers - 1 || 1); // 0 to 1
-            const z = t * thickness;
-            
-            // Authentic geometric bevel: completely flat side-walls with smoothly rounded tip edges
-            let scale = 1.0;
-            const bevelLimit = Math.max(0.001, bevel); 
-            const maxPinch = 0.06; // The absolute maximum inset at the very tip (6% scale reduction)
-
-            if (t < bevelLimit) {
-              const progress = t / bevelLimit; // 0 at tip, 1 at flat wall start
-              const arc = Math.sqrt(1 - Math.pow(1 - progress, 2)); // Circular arc easing
-              scale = 1.0 - maxPinch + (maxPinch * arc);
-            } else if (t > 1.0 - bevelLimit) {
-              const progress = (1.0 - t) / bevelLimit; 
-              const arc = Math.sqrt(1 - Math.pow(1 - progress, 2));
-              scale = 1.0 - maxPinch + (maxPinch * arc);
-            }
-
-            // Using overlapping BoxGeometries eliminates the 90-degree disappearing gaps completely.
-            // 1.1x multiplier ensures boxes visually fuse into one completely solid block with zero gaps.
-            const sliceDepth = (thickness / (layers - 1 || 1)) * 1.1;
-
-            return (
-              <mesh key={i} position={[0, 0, z]} scale={[scale, scale, 1]} castShadow receiveShadow>
-                <boxGeometry args={[width, height, sliceDepth]} />
-                <meshStandardMaterial
-                  map={texture}
-                  transparent={false}
-                  alphaTest={edgeThreshold}
-                  side={THREE.DoubleSide}
-                  {...materialProps}
-                />
-              </mesh>
-            );
-          })}
+      {/* 
+        Intensified vertical bounce logic using 'floatingRange' and higher floatIntensity 
+        This provides the very slight, smooth up & down float the user requested without spinning.
+      */}
+      <Float speed={floatSpeed} rotationIntensity={0} floatIntensity={1.5} floatingRange={[0.1, 0.6]}>
+        <group ref={groupRef}>
+          {geometry && (
+            <mesh geometry={geometry} scale={[width, height, 1]} castShadow receiveShadow>
+              <meshStandardMaterial
+                map={texture}
+                transparent={true}
+                alphaTest={edgeThreshold}
+                side={THREE.DoubleSide}
+                {...materialProps}
+              />
+            </mesh>
+          )}
         </group>
       </Float>
     </Center>
@@ -117,11 +142,43 @@ export default function App() {
   const [bevel, setBevel] = useState(0.08);
   const [layers, setLayers] = useState(120);
   const [autoRotate, setAutoRotate] = useState(true);
+  const [floatSpeed, setFloatSpeed] = useState(3.0);
   const [finish, setFinish] = useState<'matte' | 'glossy' | 'metal'>('matte');
   const [bgPreset, setBgPreset] = useState<'white' | 'dark' | 'slate' | 'sand'>('white');
+  const [showEmbedModal, setShowEmbedModal] = useState(false);
+  const [copied, setCopied] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const exportRef = useRef<() => void>();
 
   const activeBg = BG_PRESETS[bgPreset];
+
+  const [activeFile, setActiveFile] = useState<File | null>(null);
+  const [isUploading, setIsUploading] = useState(false);
+  const [embedId, setEmbedId] = useState<string | null>(null);
+  const [embedData, setEmbedData] = useState<any>(null);
+  const [isEmbedMode, setIsEmbedMode] = useState(false);
+
+  useEffect(() => {
+    const urlParams = new URLSearchParams(window.location.search);
+    const id = urlParams.get('id');
+    if (id) {
+      setIsEmbedMode(true);
+      const loadEmbed = async () => {
+        try {
+          const docRef = doc(db, 'embeds', id);
+          const docSnap = await getDoc(docRef);
+          if (docSnap.exists()) {
+            setEmbedData(docSnap.data());
+          } else {
+            console.error("No such embed!");
+          }
+        } catch (e) {
+          console.error("Error fetching embed:", e);
+        }
+      }
+      loadEmbed();
+    }
+  }, []);
 
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     if (e.target.files && e.target.files.length > 0) {
@@ -130,6 +187,8 @@ export default function App() {
   };
 
   const processFile = (file: File) => {
+    setActiveFile(file);
+    setEmbedId(null);
     const url = URL.createObjectURL(file);
     const img = new Image();
     img.onload = () => {
@@ -156,17 +215,100 @@ export default function App() {
     setIsHovering(false);
   };
 
+  const generateEmbedCode = async () => {
+    if (!activeFile) return;
+    if (embedId) {
+      setShowEmbedModal(true);
+      return;
+    }
+    setIsUploading(true);
+    try {
+      const user = await signIn();
+      if (!user) throw new Error("Could not sign in");
+
+      const fileExt = activeFile.name.split('.').pop() || 'png';
+      const filePath = `uploads/${user.uid}/${Date.now()}.${fileExt}`;
+      const storageRef = ref(storage, filePath);
+
+      await uploadBytes(storageRef, activeFile);
+      const downloadUrl = await getDownloadURL(storageRef);
+
+      const newDocId = Math.random().toString(36).substring(2, 12);
+      await setDoc(doc(db, "embeds", newDocId), {
+        userId: user.uid,
+        imageUrl: downloadUrl,
+        thickness,
+        aspectRatio,
+        autoRotate,
+        edgeThreshold,
+        bevel,
+        layers,
+        finish,
+        floatSpeed,
+        bgPreset,
+        createdAt: serverTimestamp()
+      });
+
+      setEmbedId(newDocId);
+      setShowEmbedModal(true);
+    } catch (err) {
+      console.error("Error creating embed", err);
+      alert("Failed to generate embed code. Check console.");
+    } finally {
+      setIsUploading(false);
+    }
+  };
+
   const resetAll = () => {
     setFileUrl(null);
+    setActiveFile(null);
+    setEmbedId(null);
     setThickness(0.8);
     setEdgeThreshold(0.6);
     setBevel(0.08);
     setLayers(120);
     setAutoRotate(true);
+    setFloatSpeed(3.0);
     setFinish('matte');
     setBgPreset('white');
     if (fileInputRef.current) fileInputRef.current.value = '';
   };
+
+  if (isEmbedMode) {
+    if (!embedData) {
+      return (
+        <div className="flex items-center justify-center h-screen w-full bg-[#fdfdfd]">
+          <Loader2 className="w-8 h-8 text-[#888] animate-spin" />
+        </div>
+      );
+    }
+    const preset = BG_PRESETS[embedData.bgPreset as keyof typeof BG_PRESETS] || BG_PRESETS.white;
+    return (
+      <div style={{ backgroundColor: preset.bg }} className="w-full h-screen relative overflow-hidden">
+        <Canvas camera={{ position: [0, 0, 10], fov: 60 }} shadows>
+          <ambientLight intensity={embedData.bgPreset === 'white' ? 1.6 : 0.8} />
+          <directionalLight position={[5, 10, 8]} intensity={1.0} castShadow shadow-bias={-0.001} shadow-mapSize-width={1024} shadow-mapSize-height={1024} />
+          <directionalLight position={[-5, 5, -8]} intensity={0.5} />
+          <Suspense fallback={null}>
+            <ImageTo3D 
+              imageUrl={embedData.imageUrl} 
+              thickness={embedData.thickness} 
+              aspectRatio={embedData.aspectRatio}
+              autoRotate={embedData.autoRotate}
+              edgeThreshold={embedData.edgeThreshold}
+              bevel={embedData.bevel}
+              layers={embedData.layers}
+              finish={embedData.finish}
+              floatSpeed={embedData.floatSpeed}
+            />
+            <Environment preset="city" />
+            <ContactShadows position={[0, -7, 0]} opacity={embedData.bgPreset === 'dark' ? 0.8 : 0.3} scale={20} blur={2.5} far={12} color={embedData.bgPreset === 'dark' ? '#000000' : '#111111'} />
+          </Suspense>
+          <OrbitControls enablePan={true} minDistance={3} maxDistance={25} dampingFactor={0.05} />
+        </Canvas>
+      </div>
+    );
+  }
 
   return (
     <div className="flex h-screen w-full bg-[var(--color-bg)] text-[var(--color-text-main)] font-sans selection:bg-[var(--color-border)] overflow-hidden">
@@ -322,6 +464,19 @@ export default function App() {
               />
             </div>
 
+            {/* Float Speed Slider */}
+            <div className="flex flex-col mb-[24px]">
+              <div className="flex justify-between items-center mb-[12px]">
+                <label className="text-[11px] uppercase tracking-[1px] text-[var(--color-text-sub)]">Float Speed</label>
+                <span className="text-[11px] font-[500] text-[var(--color-text-main)]">{floatSpeed.toFixed(1)}x</span>
+              </div>
+              <input 
+                type="range" min="0" max="10" step="0.5" value={floatSpeed}
+                onChange={(e) => setFloatSpeed(parseFloat(e.target.value))}
+                className="w-full h-[2px] bg-[#e0e0e0] appearance-none cursor-pointer outline-none [&::-webkit-slider-thumb]:appearance-none [&::-webkit-slider-thumb]:w-[12px] [&::-webkit-slider-thumb]:h-[12px] [&::-webkit-slider-thumb]:bg-[var(--color-accent)] [&::-webkit-slider-thumb]:border-none [&::-webkit-slider-thumb]:rounded-full mb-[8px]"
+              />
+            </div>
+
             {/* Toggles */}
             <div className="flex flex-col gap-[12px]">
               <label className="flex items-center justify-between cursor-pointer bg-[var(--color-bg)] p-[12px] rounded-[4px] border border-[var(--color-border)]">
@@ -336,7 +491,7 @@ export default function App() {
         </div>
 
         {/* Footer Actions */}
-        <div className="px-[24px] pb-[40px] pt-4 mt-auto border-t border-[transparent]">
+        <div className="px-[24px] pb-[40px] pt-4 mt-auto flex flex-col gap-2 border-t border-[transparent]">
           <button 
             onClick={resetAll}
             disabled={!fileUrl}
@@ -381,10 +536,12 @@ export default function App() {
                   bevel={bevel}
                   layers={layers}
                   finish={finish}
+                  floatSpeed={floatSpeed}
+                  exportRef={exportRef}
                 />
                 
                 <Environment preset="city" />
-                <ContactShadows position={[0, -6, 0]} opacity={bgPreset === 'dark' ? 0.8 : 0.3} scale={20} blur={2.5} far={10} color={bgPreset === 'dark' ? '#000000' : '#111111'} />
+                <ContactShadows position={[0, -7, 0]} opacity={bgPreset === 'dark' ? 0.8 : 0.3} scale={20} blur={2.5} far={12} color={bgPreset === 'dark' ? '#000000' : '#111111'} />
               </Suspense>
 
               <OrbitControls 
@@ -396,15 +553,34 @@ export default function App() {
             </Canvas>
 
             {/* Overlay HUD matching the design */}
-            <div className="absolute top-[40px] left-[40px] right-[40px] pointer-events-none flex justify-between items-center">
-              <div className="text-[11px] px-[12px] py-[4px] bg-[#e8f5e9] text-[#2e7d32] rounded-[100px] font-[600]">
+            <div className="absolute top-[40px] left-[40px] pointer-events-none">
+              <div className="text-[11px] px-[12px] py-[4px] bg-[#e8f5e9] text-[#2e7d32] rounded-[100px] font-[600] inline-block shadow-sm overflow-hidden">
                 Active: Volumetric_Logo.mesh
               </div>
-              <div className="flex gap-[16px] pointer-events-auto">
-                <button style={{ color: activeBg.sub }} className="bg-transparent border-none text-[12px] font-sans px-0 py-0 cursor-pointer">Orbit</button>
+            </div>
+
+            {/* Top Right Actions */}
+            <div className="absolute top-[32px] right-[40px] pointer-events-auto flex items-center gap-[24px]">
+              <div className="flex gap-[16px] mr-2">
+                <button style={{ color: activeBg.sub }} className="bg-transparent border-none text-[12px] font-sans px-0 py-0 cursor-pointer hover:opacity-80">Orbit</button>
                 <button style={{ color: activeBg.text }} className="bg-transparent border-none text-[12px] font-bold font-sans px-0 py-0 cursor-pointer">Pan</button>
-                <button style={{ color: activeBg.sub }} className="bg-transparent border-none text-[12px] font-sans px-0 py-0 cursor-pointer">Zoom</button>
+                <button style={{ color: activeBg.sub }} className="bg-transparent border-none text-[12px] font-sans px-0 py-0 cursor-pointer hover:opacity-80">Zoom</button>
               </div>
+              <button 
+                onClick={() => exportRef.current && exportRef.current()}
+                className="flex items-center gap-2 px-4 py-[10px] bg-white border border-[var(--color-border)] text-[var(--color-text-main)] text-[13px] font-[600] rounded-[8px] shadow-sm hover:opacity-90 hover:-translate-y-0.5 transition-all cursor-pointer"
+              >
+                <Download className="w-[16px] h-[16px]" />
+                Export .GLB
+              </button>
+              <button 
+                onClick={generateEmbedCode}
+                disabled={isUploading}
+                className="flex items-center gap-2 px-4 py-[10px] bg-[var(--color-accent)] text-white text-[13px] font-[600] rounded-[8px] shadow-sm border-none hover:opacity-90 hover:-translate-y-0.5 transition-all cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+              >
+                {isUploading ? <Loader2 className="w-[16px] h-[16px] animate-spin" /> : <Code className="w-[16px] h-[16px]" />}
+                {isUploading ? "Uploading..." : "Embed Code"}
+              </button>
             </div>
 
             <div className="absolute bottom-[40px] left-[40px] pointer-events-none">
@@ -430,6 +606,45 @@ export default function App() {
         ref={fileInputRef} 
         onChange={handleFileChange} 
       />
+
+      {/* Embed Modal */}
+      {showEmbedModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 backdrop-blur-sm">
+          <div className="bg-[var(--color-bg)] w-[480px] p-8 rounded-xl shadow-2xl relative border border-[var(--color-border)]">
+            <button 
+              onClick={() => { setShowEmbedModal(false); setCopied(false); }}
+              className="absolute top-6 right-6 text-[var(--color-text-sub)] hover:text-[var(--color-text-main)] bg-transparent border-none cursor-pointer"
+            >
+              <X className="w-5 h-5" />
+            </button>
+            <div className="flex items-center gap-3 mb-2">
+              <Code className="w-5 h-5 text-[var(--color-accent)]" />
+              <h2 className="text-lg font-bold text-[var(--color-text-main)] font-sans m-0">Embed 3D Element</h2>
+            </div>
+            <p className="text-[13px] text-[var(--color-text-sub)] mb-6 mt-2 leading-relaxed">
+              Place this shortcode into your website's HTML (WordPress, Next.js, Webflow, etc.) to securely embed this 3D animation natively.
+            </p>
+            
+            <div className="relative group">
+              <textarea 
+                readOnly
+                value={`<iframe \n  title="3D Image Extrusion"\n  src="${window.location.origin}/?id=${embedId}"\n  width="100%" \n  height="500px"\n  frameborder="0"\n  allow="accelerometer; autoplay; encrypted-media; gyroscope; picture-in-picture"\n  style="border-radius: 8px; overflow: hidden; background: transparent;"\n></iframe>`}
+                className="w-full h-[160px] p-4 bg-[#f8f9fa] border border-[var(--color-border)] rounded-lg text-[12px] font-mono text-[var(--color-text-sub)] resize-none focus:outline-none"
+              />
+              <button 
+                onClick={() => {
+                  navigator.clipboard.writeText(`<iframe title="3D Image Extrusion" src="${window.location.origin}/?id=${embedId}" width="100%" height="500px" frameborder="0" allow="accelerometer; autoplay; encrypted-media; gyroscope; picture-in-picture" style="border-radius: 8px; overflow: hidden; background: transparent;"></iframe>`);
+                  setCopied(true);
+                  setTimeout(() => setCopied(false), 2000);
+                }}
+                className="absolute top-3 right-3 bg-[var(--color-bg)] border border-[var(--color-border)] hover:bg-gray-50 text-[var(--color-text-sub)] hover:text-[var(--color-text-main)] w-8 h-8 rounded flex items-center justify-center cursor-pointer transition-colors shadow-sm"
+              >
+                {copied ? <Check className="w-4 h-4 text-green-500" /> : <Copy className="w-4 h-4" />}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

@@ -1,0 +1,30 @@
+{
+  "entities": {
+    "Embed": {
+      "title": "Embed",
+      "description": "A 3D embed configuration.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "imageUrl": { "type": "string" },
+        "thickness": { "type": "number" },
+        "aspectRatio": { "type": "number" },
+        "autoRotate": { "type": "boolean" },
+        "edgeThreshold": { "type": "number" },
+        "bevel": { "type": "number" },
+        "layers": { "type": "number" },
+        "finish": { "type": "string", "enum": ["matte", "glossy", "metal"] },
+        "floatSpeed": { "type": "number" },
+        "bgPreset": { "type": "string", "enum": ["white", "dark", "slate", "sand"] },
+        "createdAt": { "type": "number", "description": "timestamp" }
+      },
+      "required": ["imageUrl", "thickness", "aspectRatio", "autoRotate", "edgeThreshold", "bevel", "layers", "finish", "floatSpeed", "bgPreset", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/embeds/{embedId}": {
+      "schema": { "$ref": "#/entities/Embed" },
+      "description": "Stores user-generated embeds."
+    }
+  }
+}
